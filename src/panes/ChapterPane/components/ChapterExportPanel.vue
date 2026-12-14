@@ -89,6 +89,16 @@ function updateSelectedIds({
   extractIds(removed).forEach((id) => selectedIds.value.delete(id))
 }
 
+function checkAllChapters() {
+  chapterInfos.value
+    .filter((chapter) => isChapterSelectable(chapter))
+    .forEach((chapter) => checkedIds.value.add(chapter.chapterId))
+}
+
+function uncheckAllChapters() {
+  checkedIds.value.clear()
+}
+
 const dropdownX = ref<number>(0)
 const dropdownY = ref<number>(0)
 const dropdownShowing = ref<boolean>(false)
@@ -118,9 +128,7 @@ const dropdownOptions: DropdownOption[] = [
     key: 'check-all',
     props: {
       onClick: () => {
-        chapterInfos.value
-          .filter((chapter) => isChapterSelectable(chapter))
-          .forEach((chapter) => checkedIds.value.add(chapter.chapterId))
+        checkAllChapters()
         dropdownShowing.value = false
       },
     },
@@ -130,7 +138,7 @@ const dropdownOptions: DropdownOption[] = [
     key: 'uncheck-all',
     props: {
       onClick: () => {
-        checkedIds.value.clear()
+        uncheckAllChapters()
         dropdownShowing.value = false
       },
     },
@@ -231,7 +239,7 @@ const ChapterCheckbox = defineComponent({
       <NCheckbox
         data-key={props.chapter.chapterId}
         class={[
-          'hover:bg-gray-200!',
+          'hover:bg-[var(--app-fill)]!',
           {
             selectable: isChapterSelectable(props.chapter),
             selected: selectedIds.value.has(props.chapter.chapterId),
@@ -268,7 +276,7 @@ const ChapterCheckbox = defineComponent({
         <template #trigger>
           <n-icon class="ml-1 cursor-help" size="22"><PhPalette /></n-icon>
         </template>
-        <div class="flex flex-col gap-1 text-xs leading-5 bg-white p-2 rounded-lg">
+        <div class="flex flex-col gap-1 text-xs leading-5 p-2 rounded-lg" style="background: var(--app-card)">
           <div class="flex items-center gap-2">
             <span class="h-3.5 w-3.5 shrink-0 rounded border border-solid border-orange bg-orange-1" />
             <span>仅 曾导出过PDF</span>
@@ -283,6 +291,8 @@ const ChapterCheckbox = defineComponent({
           </div>
         </div>
       </n-popover>
+      <n-button size="small" @click="checkAllChapters">全选</n-button>
+      <n-button size="small" @click="uncheckAllChapters">取消全选</n-button>
       <n-button class="ml-auto" size="small" @click="props.reload">刷新</n-button>
       <n-button size="small" type="primary" @click="exportCbz">导出cbz</n-button>
       <n-button size="small" type="primary" @click="exportPdf">导出pdf</n-button>

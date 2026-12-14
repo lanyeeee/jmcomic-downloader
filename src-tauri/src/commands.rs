@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 use std::{
@@ -22,10 +23,10 @@ use crate::config::Config;
 use crate::errors::{CommandError, CommandResult};
 use crate::events::{DownloadAllFavoritesEvent, UpdateDownloadedComicsEvent};
 use crate::extensions::{AppHandleExt, EyreReportToMessage, WalkDirEntryExt};
-use crate::responses::{GetUserProfileRespData, GetWeeklyInfoRespData};
+use crate::responses::{GetUserProfileRespData, GetWeeklyInfoRespData, ToggleFavoriteRespData};
 use crate::types::{
     ChapterInfo, Comic, ComicInFavorite, ComicInSearch, ComicInWeekly, FavoriteSort,
-    GetFavoriteResult, GetWeeklyResult, LogMetadata, SearchResultVariant, SearchSort,
+    GetFavoriteResult, GetWeeklyResult, LocalState, LogMetadata, SearchResultVariant, SearchSort,
 };
 use crate::{export, logger, utils};
 
@@ -51,11 +52,13 @@ pub fn save_config(app: AppHandle, config: Config) -> CommandResult<()> {
     let config_state = app.get_config();
     let jm_client = app.get_jm_client();
 
-    let proxy_changed = {
+    let client_reload_needed = {
         let config_state = config_state.read();
         config_state.proxy_mode != config.proxy_mode
             || config_state.proxy_host != config.proxy_host
             || config_state.proxy_port != config.proxy_port
+            || config_state.manual_cookie != config.manual_cookie
+            || config_state.user_agent != config.user_agent
     };
 
     let enable_file_logger = config.enable_file_logger;
@@ -70,7 +73,7 @@ pub fn save_config(app: AppHandle, config: Config) -> CommandResult<()> {
         tracing::debug!("保存配置成功");
     }
 
-    if proxy_changed {
+    if client_reload_needed {
         jm_client.reload_client();
     }
 
@@ -103,6 +106,47 @@ pub async fn login(
         .map_err(|err| CommandError::from("登录失败", err))?;
 
     Ok(user_profile)
+}
+
+/// 收藏/取消收藏一本漫画，返回服务端告知的实际动作
+#[tauri::command]
+#[specta::specta]
+#[instrument(level = "error", skip_all, fields(comic_id = comic_id))]
+pub async fn toggle_favorite(
+    app: AppHandle,
+    comic_id: i64,
+) -> CommandResult<ToggleFavoriteRespData> {
+    let jm_client = app.get_jm_client();
+
+    match jm_client.toggle_favorite_comic(comic_id).await {
+        Ok(resp) => Ok(resp),
+        Err(err) => {
+            // 登录态失效时服务端会返回 401「请先登入会员」，此时用已保存的账号重新登录后重试一次
+            let message = err.to_string();
+            let login_required = message.contains("401") || message.contains("请先登入会员");
+            if !login_required {
+                return Err(CommandError::from("收藏失败", err));
+            }
+
+            let (username, password) = {
+                let config = app.get_config();
+                let config = config.read();
+                (config.username.clone(), config.password.clone())
+            };
+            if username.is_empty() || password.is_empty() {
+                return Err(CommandError::from("收藏失败", err.wrap_err("登录已过期，请重新登录")));
+            }
+
+            jm_client.login(&username, &password).await.map_err(|login_err| {
+                CommandError::from("收藏失败", login_err.wrap_err("自动重新登录失败"))
+            })?;
+
+            jm_client
+                .toggle_favorite_comic(comic_id)
+                .await
+                .map_err(|err| CommandError::from("收藏失败", err))
+        }
+    }
 }
 
 #[tauri::command]
@@ -465,6 +509,13 @@ pub async fn update_downloaded_comics(app: AppHandle) -> CommandResult<()> {
         let comic_title = &downloaded_comic.name;
         let comic_id = downloaded_comic.id;
         let current = (i + 1) as i64;
+
+        // 只存在于索引里的漫画（文件已被搬走）不参与更新，避免偷偷重新下载
+        if downloaded_comic.local_state == Some(LocalState::Missing) {
+            let _ = UpdateDownloadedComicsEvent::GetComicProgress { current, total }.emit(&app);
+            sleep(Duration::from_secs(interval_sec)).await;
+            continue;
+        }
         let _ = UpdateDownloadedComicsEvent::GetComicProgress { current, total }.emit(&app);
 
         let comic = match utils::get_comic(app.clone(), comic_id)
@@ -543,8 +594,22 @@ pub async fn update_downloaded_comics(app: AppHandle) -> CommandResult<()> {
 #[specta::specta]
 #[instrument(level = "error", skip_all, fields(path = path))]
 pub fn show_path_in_file_manager(app: AppHandle, path: &str) -> CommandResult<()> {
+    // 下载目录、导出目录、日志目录在用户还没产生任何内容时并不存在，
+    // 此时直接 reveal 会抛 os error 2（No such file or directory），让用户以为按钮坏了。
+    // 所以：目录不存在就先建出来；文件不存在（如 config.json 被删）则退而揭示它所在的目录。
+    let mut target = PathBuf::from(path);
+    if !target.exists() {
+        if target.extension().is_some() {
+            if let Some(parent) = target.parent() {
+                target = parent.to_path_buf();
+            }
+        } else {
+            std::fs::create_dir_all(&target)
+                .map_err(|err| CommandError::from("创建目录失败", err))?;
+        }
+    }
     app.opener()
-        .reveal_item_in_dir(path)
+        .reveal_item_in_dir(target)
         .map_err(|err| CommandError::from("在文件管理器中打开失败", err))?;
     Ok(())
 }
@@ -570,6 +635,56 @@ pub async fn sync_favorite_folder(app: AppHandle) -> CommandResult<()> {
     Ok(())
 }
 
+/// 本地封面数据，直接给前端当 `<img src>` 用，避免走网络请求被 CDN 拒绝
+#[derive(Debug, Clone, serde::Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct CoverData {
+    /// 真实图片类型，例如 `image/webp`。注意文件后缀统一是 `cover.jpg`，但内容可能是 WebP
+    pub mime: String,
+    pub base64: String,
+}
+
+/// 读取漫画目录下的 `cover.jpg` 并转成 data URL 需要的片段。
+/// 返回 `None` 表示本地没有封面，前端再退回网络地址。
+#[tauri::command(async)]
+#[specta::specta]
+#[instrument(level = "error", skip_all)]
+pub fn get_comic_cover(comic_download_dir: String) -> CommandResult<Option<CoverData>> {
+    use base64::Engine;
+
+    let cover_path = std::path::Path::new(&comic_download_dir).join("cover.jpg");
+    // 正常封面只有几十 KB；给异常大文件设上限，避免经 base64 + IPC 放大占用内存
+    const MAX_COVER_BYTES: usize = 16 * 1024 * 1024;
+
+    let Ok(bytes) = std::fs::read(&cover_path) else {
+        return Ok(None);
+    };
+
+    if bytes.is_empty() || bytes.len() > MAX_COVER_BYTES {
+        return Ok(None);
+    }
+
+    // 按文件头判断真实格式：下载格式是 WebP 时，封面内容其实是 WebP，但文件名仍是 cover.jpg
+    let mime = if bytes.starts_with(b"RIFF") {
+        "image/webp"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "image/png"
+    } else if bytes.starts_with(b"GIF8") {
+        "image/gif"
+    } else {
+        return Ok(None);
+    };
+
+    let base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+
+    Ok(Some(CoverData {
+        mime: mime.to_owned(),
+        base64,
+    }))
+}
+
 #[allow(clippy::needless_pass_by_value)]
 #[allow(clippy::too_many_lines)]
 #[tauri::command(async)]
@@ -577,6 +692,11 @@ pub async fn sync_favorite_folder(app: AppHandle) -> CommandResult<()> {
 #[instrument(level = "error", skip_all)]
 pub fn get_downloaded_comics(app: AppHandle) -> Vec<Comic> {
     let download_dir = app.get_config().read().download_dir.clone();
+
+    // 索引目录：每本漫画的元数据在这里留一份副本，下载目录里的文件被搬走后仍能列出库存
+    let index_dir = utils::get_library_index_dir(&app)
+        .inspect_err(|err| tracing::error!("获取本地库存索引目录失败: {err:?}"))
+        .ok();
     // 遍历下载目录，获取所有漫画元数据文件的路径和修改时间
     let mut metadata_path_with_modify_time = Vec::new();
     for entry in WalkDir::new(&download_dir)
@@ -625,7 +745,15 @@ pub fn get_downloaded_comics(app: AppHandle) -> Vec<Comic> {
     let mut downloaded_comics = Vec::new();
     for (metadata_path, _) in metadata_path_with_modify_time {
         match Comic::from_metadata(&metadata_path) {
-            Ok(comic) => downloaded_comics.push(comic),
+            Ok(comic) => {
+                if let Some(index_dir) = &index_dir {
+                    let index_path = index_dir.join(format!("{}.json", comic.id));
+                    if let Err(err) = std::fs::copy(&metadata_path, &index_path) {
+                        tracing::error!("同步索引`{}`失败: {err:?}", index_path.display());
+                    }
+                }
+                downloaded_comics.push(comic);
+            }
             Err(err) => {
                 let err_title = "获取已下载漫画的过程中遇到错误，已跳过";
                 let message = err.to_message();
@@ -680,7 +808,39 @@ pub fn get_downloaded_comics(app: AppHandle) -> Vec<Comic> {
         unique_comics.push(chosen_comic);
     }
 
+    // 合并只存在于索引里的条目：这些漫画的文件已经被搬走或删除，但仍然要能在库存里看到
+    if let Some(index_dir) = &index_dir {
+        let existing_ids: HashSet<i64> = unique_comics.iter().map(|comic| comic.id).collect();
+        unique_comics.extend(utils::load_comics_only_in_index(index_dir, &existing_ids));
+    }
+
     unique_comics
+}
+
+#[tauri::command(async)]
+#[specta::specta]
+#[allow(clippy::needless_pass_by_value)]
+#[instrument(level = "error", skip_all)]
+pub fn remove_comics_from_index(app: AppHandle, comic_ids: Vec<i64>) -> CommandResult<()> {
+    let index_dir = utils::get_library_index_dir(&app)
+        .map_err(|err| CommandError::from("获取本地库存索引目录失败", err))?;
+
+    for comic_id in comic_ids {
+        let index_path = index_dir.join(format!("{comic_id}.json"));
+        if !index_path.exists() {
+            continue;
+        }
+
+        std::fs::remove_file(&index_path)
+            .map_err(|err| {
+                CommandError::from(
+                    "删除本地库存索引条目失败",
+                    eyre!(err).wrap_err(format!("路径: {}", index_path.display())),
+                )
+            })?;
+    }
+
+    Ok(())
 }
 
 #[tauri::command(async)]
@@ -844,3 +1004,61 @@ pub fn open_log_file(path: &str) -> CommandResult<Vec<LogMetadata>> {
 
     Ok(logs)
 }
+
+#[cfg(test)]
+mod cover_tests {
+    use super::get_comic_cover;
+
+    fn temp_comic_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let dir = std::env::temp_dir().join(format!("jmcomic-cover-{tag}-{nanos}"));
+        std::fs::create_dir_all(&dir).expect("创建临时目录失败");
+        dir
+    }
+
+    #[test]
+    fn detects_webp_content_named_as_jpg() {
+        let dir = temp_comic_dir("webp");
+        // RIFF....WEBP 头
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend_from_slice(&[0x24, 0x00, 0x00, 0x00]);
+        bytes.extend_from_slice(b"WEBPVP8 ");
+        std::fs::write(dir.join("cover.jpg"), &bytes).expect("写入失败");
+
+        let cover = get_comic_cover(dir.to_string_lossy().to_string())
+            .expect("读取封面失败")
+            .expect("应该有封面");
+
+        assert_eq!(cover.mime, "image/webp");
+        assert!(!cover.base64.is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn detects_jpeg() {
+        let dir = temp_comic_dir("jpeg");
+        std::fs::write(dir.join("cover.jpg"), [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]).expect("写入失败");
+
+        let cover = get_comic_cover(dir.to_string_lossy().to_string())
+            .expect("读取封面失败")
+            .expect("应该有封面");
+
+        assert_eq!(cover.mime, "image/jpeg");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn returns_none_when_missing_or_not_an_image() {
+        let dir = temp_comic_dir("none");
+        assert!(get_comic_cover(dir.to_string_lossy().to_string()).expect("调用失败").is_none());
+
+        std::fs::write(dir.join("cover.jpg"), b"<html>403</html>").expect("写入失败");
+        assert!(get_comic_cover(dir.to_string_lossy().to_string()).expect("调用失败").is_none());
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+}
+

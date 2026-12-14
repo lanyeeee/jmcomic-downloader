@@ -23,12 +23,12 @@ watch([() => store.config?.apiDomainMode, () => store.config?.customApiDomain], 
           <n-radio value="Jpeg">jpg</n-radio>
         </template>
         1. 有损
-        <span class="text-red">(肉眼看不出)</span>
+        <span style="color: var(--app-red)">(肉眼看不出)</span>
         <br />
         2. 文件体积小
         <br />
         4. 宽高的上限为65534
-        <span class="text-red">(某些条漫可能会超过这个上限导致报错)</span>
+        <span style="color: var(--app-red)">(某些条漫可能会超过这个上限导致报错)</span>
         <br />
         3. 编码速度最快
         <br />
@@ -40,7 +40,7 @@ watch([() => store.config?.apiDomainMode, () => store.config?.customApiDomain], 
         1. 无损
         <br />
         2. 文件体积大
-        <span class="text-red">(约为jpg的5倍)</span>
+        <span style="color: var(--app-red)">(约为jpg的5倍)</span>
         <br />
         3. 编码速度最慢
         <br />
@@ -52,10 +52,10 @@ watch([() => store.config?.apiDomainMode, () => store.config?.customApiDomain], 
         1. 无损
         <br />
         2. 文件体积大
-        <span class="text-red">(约为jpg的4倍)</span>
+        <span style="color: var(--app-red)">(约为jpg的4倍)</span>
         <br />
         3. 宽高的上限为16383
-        <span class="text-red">(某些条漫可能会超过这个上限导致报错)</span>
+        <span style="color: var(--app-red)">(某些条漫可能会超过这个上限导致报错)</span>
         <br />
         4. 编码速度较慢
         <br />
@@ -98,16 +98,16 @@ watch([() => store.config?.apiDomainMode, () => store.config?.customApiDomain], 
         </div>
       </div>
       <div class="font-semibold mt-2">例如格式</div>
-      <div class="bg-gray-200 rounded-md p-1 text-black w-fit">
+      <div class="rounded-md p-1 w-fit" style="background: var(--app-fill); color: var(--app-label)">
         {author}/[{author}] {comic_title}({comic_id})/{order} - {chapter_title}
       </div>
       <div class="font-semibold">下载《蓦然回首》第1话会产生三层文件夹，分别是</div>
       <div class="flex gap-1 text-black">
-        <span class="bg-gray-200 rounded-md px-2 w-fit">藤本树, 藤本タツキ</span>
+        <span class="rounded-md px-2 w-fit" style="background: var(--app-fill); color: var(--app-label)">藤本树, 藤本タツキ</span>
         <span class="rounded bg-gray-500 px-1 text-white">/</span>
-        <span class="bg-gray-200 rounded-md px-2 w-fit">[藤本树, 藤本タツキ] 蓦然回首(384524)</span>
+        <span class="rounded-md px-2 w-fit" style="background: var(--app-fill); color: var(--app-label)">[藤本树, 藤本タツキ] 蓦然回首(384524)</span>
         <span class="rounded bg-gray-500 px-1 text-white">/</span>
-        <span class="bg-gray-200 rounded-md px-2 w-fit">1 - 第1话</span>
+        <span class="rounded-md px-2 w-fit" style="background: var(--app-fill); color: var(--app-label)">1 - 第1话</span>
       </div>
       <template #trigger>
         <n-input

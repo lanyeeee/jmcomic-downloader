@@ -30,6 +30,66 @@ use crate::utils;
 
 pub const IMAGE_DOMAIN: &str = "cdn-msp2.jmapiproxy2.cc";
 
+pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36";
+
+/// 实际使用的 User-Agent：配置里填了就用配置，否则用默认值。
+/// 导入 Cloudflare 的 cf_clearance 时，这个 UA 必须和取到 cookie 的浏览器一致，
+/// 否则 Cloudflare 会认为 cookie 与客户端不符，重新发起挑战。
+pub fn user_agent(app: &AppHandle) -> String {
+    let custom = app.get_config().read().user_agent.trim().to_string();
+    if custom.is_empty() {
+        DEFAULT_USER_AGENT.to_string()
+    } else {
+        custom
+    }
+}
+
+/// 把配置里粘贴的 cookie 应用到共用的 cookie jar。
+/// 支持 a=1; b=2 形式，也容忍前面带 Cookie: 前缀。
+fn apply_manual_cookies(app: &AppHandle, jar: &Jar) {
+    let manual_cookie = app.get_config().read().manual_cookie.clone();
+    let manual_cookie = manual_cookie.trim();
+    if manual_cookie.is_empty() {
+        return;
+    }
+    let manual_cookie = manual_cookie
+        .strip_prefix("Cookie:")
+        .unwrap_or(manual_cookie)
+        .trim();
+
+    let mut hosts: Vec<String> = [
+        "cdn-msp3.18comic.vip",
+        "cdn-msp2.18comic.vip",
+        "cdn-msp1.18comic.vip",
+        "cdn-msp2.jmapiproxy2.cc",
+        "18comic.vip",
+    ]
+    .iter()
+    .map(|host| (*host).to_string())
+    .collect();
+
+    let api_domain = app.get_config().read().get_api_domain();
+    if !api_domain.is_empty() {
+        hosts.push(api_domain);
+    }
+
+    for host in hosts {
+        let Ok(url) = reqwest::Url::parse(format!("https://{host}/").as_str()) else {
+            continue;
+        };
+        for pair in manual_cookie.split(';') {
+            let pair = pair.trim();
+            if pair.is_empty() {
+                continue;
+            }
+            jar.add_cookie_str(format!("{pair}; Path=/").as_str(), &url);
+        }
+    }
+
+    tracing::info!("已应用手动导入的 cookie");
+}
+
+
 const APP_TOKEN_SECRET: &str = "18comicAPP";
 const APP_TOKEN_SECRET_2: &str = "18comicAPPContent";
 const APP_DATA_SECRET: &str = "185Hcomic3PAPP7R";
@@ -79,7 +139,7 @@ impl JmClient {
         let api_client = create_api_client(&app, &api_jar);
         let api_client = Arc::new(RwLock::new(api_client));
 
-        let img_client = create_img_client(&app);
+        let img_client = create_img_client(&app, &api_jar);
         let img_client = Arc::new(RwLock::new(img_client));
 
         Self {
@@ -93,7 +153,7 @@ impl JmClient {
     pub fn reload_client(&self) {
         let api_client = create_api_client(&self.app, &self.api_jar);
         *self.api_client.write() = api_client;
-        let img_client = create_img_client(&self.app);
+        let img_client = create_img_client(&self.app, &self.api_jar);
         *self.img_client.write() = img_client;
     }
 
@@ -120,7 +180,7 @@ impl JmClient {
             .request(method, format!("https://{api_domain}{path}").as_str())
             .header("token", token)
             .header("tokenparam", tokenparam)
-            .header("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36");
+            .header("user-agent", user_agent(&self.app));
 
         let http_resp = match form {
             Some(payload) => request.query(&query).form(&payload).send().await,
@@ -135,6 +195,27 @@ impl JmClient {
         })?;
 
         Ok(http_resp)
+    }
+
+    /// 解析 JmResp；当 body 不是 JSON 时给出可操作的诊断信息。
+    ///
+    /// JM 的 API 域名会不定期失效，失效后接口返回的是跳转到 /lander 的 HTML 页面。
+    /// 如果直接把 body 丢给 serde_json，用户只会看到 "expected value at line 1 column 1"，
+    /// 误以为是解析逻辑坏了，实际是域名已经不再指向接口。
+    fn parse_jm_resp(&self, body: &str) -> eyre::Result<JmResp> {
+        let trimmed = body.trim_start();
+        if !trimmed.starts_with('{') && !trimmed.starts_with('[') {
+            let api_domain = self.app.get_config().read().get_api_domain();
+            let hint = if trimmed.contains("/lander") {
+                "当前 API 域名已失效：服务器返回的是跳转(lander)页面，不是接口数据"
+            } else {
+                "当前 API 域名返回的不是 JSON，可能被风控拦截，或 API 域名已失效"
+            };
+            return Err(eyre!(
+                "{hint}。当前域名为 {api_domain}，请在「设置 → API 域名」中切换为 Domain3 或 Domain4 后重试。\n原始响应: {body}"
+            ));
+        }
+        serde_json::from_str::<JmResp>(body).wrap_err(format!("将body解析为JmResp失败: {body}"))
     }
 
     async fn jm_get(
@@ -179,9 +260,8 @@ impl JmClient {
                 "使用账号密码登录失败，预料之外的状态码({status}): {body}"
             ));
         }
-        // 尝试将body解析为JmResp
-        let jm_resp = serde_json::from_str::<JmResp>(&body)
-            .wrap_err(format!("将body解析为JmResp失败: {body}"))?;
+        // 尝试将body解析为JmResp（非 JSON 响应会在此给出可操作的诊断）
+        let jm_resp = self.parse_jm_resp(&body)?;
         // 检查JmResp的code字段
         if jm_resp.code != 200 {
             return Err(eyre!("使用账号密码登录失败，预料之外的code: {jm_resp:?}"));
@@ -218,9 +298,8 @@ impl JmClient {
                 "获取用户信息失败，预料之外的状态码({status}): {body}"
             ));
         }
-        // 尝试将body解析为JmResp
-        let jm_resp = serde_json::from_str::<JmResp>(&body)
-            .wrap_err(format!("将body解析为JmResp失败: {body}"))?;
+        // 尝试将body解析为JmResp（非 JSON 响应会在此给出可操作的诊断）
+        let jm_resp = self.parse_jm_resp(&body)?;
         // 检查JmResp的code字段
         if jm_resp.code != 200 {
             return Err(eyre!("获取用户信息失败，预料之外的code: {jm_resp:?}"));
@@ -267,9 +346,8 @@ impl JmClient {
         if status != reqwest::StatusCode::OK {
             return Err(eyre!("搜索失败，预料之外的状态码({status}): {body}"));
         }
-        // 尝试将body解析为JmResp
-        let jm_resp = serde_json::from_str::<JmResp>(&body)
-            .wrap_err(format!("将body解析为JmResp失败: {body}"))?;
+        // 尝试将body解析为JmResp（非 JSON 响应会在此给出可操作的诊断）
+        let jm_resp = self.parse_jm_resp(&body)?;
         // 检查JmResp的code字段
         if jm_resp.code != 200 {
             return Err(eyre!("搜索失败，预料之外的code: {jm_resp:?}"));
@@ -307,9 +385,8 @@ impl JmClient {
         if status != reqwest::StatusCode::OK {
             return Err(eyre!("获取漫画失败，预料之外的状态码({status}): {body}"));
         }
-        // 尝试将body解析为JmResp
-        let jm_resp = serde_json::from_str::<JmResp>(&body)
-            .wrap_err(format!("将body解析为JmResp失败: {body}"))?;
+        // 尝试将body解析为JmResp（非 JSON 响应会在此给出可操作的诊断）
+        let jm_resp = self.parse_jm_resp(&body)?;
         // 检查JmResp的code字段
         if jm_resp.code != 200 {
             return Err(eyre!("获取漫画失败，预料之外的code: {jm_resp:?}"));
@@ -340,9 +417,8 @@ impl JmClient {
         if status != reqwest::StatusCode::OK {
             return Err(eyre!("获取章节失败，预料之外的状态码({status}): {body}"));
         }
-        // 尝试将body解析为JmResp
-        let jm_resp = serde_json::from_str::<JmResp>(&body)
-            .wrap_err(format!("将body解析为JmResp失败: {body}"))?;
+        // 尝试将body解析为JmResp（非 JSON 响应会在此给出可操作的诊断）
+        let jm_resp = self.parse_jm_resp(&body)?;
         // 检查JmResp的code字段
         if jm_resp.code != 200 {
             return Err(eyre!("获取章节失败，预料之外的code: {jm_resp:?}"));
@@ -419,9 +495,8 @@ impl JmClient {
         if status != reqwest::StatusCode::OK {
             return Err(eyre!("获取收藏夹失败，预料之外的状态码({status}): {body}"));
         }
-        // 尝试将body解析为JmResp
-        let jm_resp = serde_json::from_str::<JmResp>(&body)
-            .wrap_err(format!("将body解析为JmResp失败: {body}"))?;
+        // 尝试将body解析为JmResp（非 JSON 响应会在此给出可操作的诊断）
+        let jm_resp = self.parse_jm_resp(&body)?;
         // 检查JmResp的code字段
         if jm_resp.code != 200 {
             return Err(eyre!("获取收藏夹失败，预料之外的code: {jm_resp:?}"));
@@ -452,9 +527,8 @@ impl JmClient {
                 "获取每周必看信息失败，预料之外的状态码({status}): {body}"
             ));
         }
-        // 尝试将body解析为JmResp
-        let jm_resp = serde_json::from_str::<JmResp>(&body)
-            .wrap_err(format!("将body解析为JmResp失败: {body}"))?;
+        // 尝试将body解析为JmResp（非 JSON 响应会在此给出可操作的诊断）
+        let jm_resp = self.parse_jm_resp(&body)?;
         // 检查JmResp的code字段
         if jm_resp.code != 200 {
             return Err(eyre!("获取每周必看信息失败，预料之外的code: {jm_resp:?}"));
@@ -496,9 +570,8 @@ impl JmClient {
                 "获取每周必看信息失败，预料之外的状态码({status}): {body}"
             ));
         }
-        // 尝试将body解析为JmResp
-        let jm_resp = serde_json::from_str::<JmResp>(&body)
-            .wrap_err(format!("将body解析为JmResp失败: {body}"))?;
+        // 尝试将body解析为JmResp（非 JSON 响应会在此给出可操作的诊断）
+        let jm_resp = self.parse_jm_resp(&body)?;
         // 检查JmResp的code字段
         if jm_resp.code != 200 {
             return Err(eyre!("获取每周必看信息失败，预料之外的code: {jm_resp:?}"));
@@ -534,9 +607,8 @@ impl JmClient {
                 "收藏/取消收藏 失败，预料之外的状态码({status}): {body}"
             ));
         }
-        // 尝试将body解析为JmResp
-        let jm_resp = serde_json::from_str::<JmResp>(&body)
-            .wrap_err(format!("将body解析为JmResp失败: {body}"))?;
+        // 尝试将body解析为JmResp（非 JSON 响应会在此给出可操作的诊断）
+        let jm_resp = self.parse_jm_resp(&body)?;
         // 检查JmResp的code字段
         if jm_resp.code != 200 {
             return Err(eyre!("收藏/取消收藏 失败，预料之外的code: {jm_resp:?}"));
@@ -561,7 +633,7 @@ impl JmClient {
             .img_client
             .read()
             .get(url)
-            .header("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36");
+            .header("user-agent", user_agent(&self.app));
         let http_resp = request.send().await?;
 
         let status = http_resp.status();
@@ -598,7 +670,13 @@ impl JmClient {
 }
 
 pub fn create_api_client(app: &AppHandle, jar: &Arc<Jar>) -> ClientWithMiddleware {
-    let builder = reqwest::ClientBuilder::new().cookie_provider(jar.clone());
+    // 连接挂住时必须能失败：没有超时的话，代理节点不响应会让请求永远悬着，
+// 占满图片并发许可后整条下载队列就停摆了。
+    let builder = reqwest::ClientBuilder::new()
+        .cookie_provider(jar.clone())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30));
+    apply_manual_cookies(app, jar);
 
     let proxy_mode = app.get_config().read().proxy_mode.clone();
     let builder = match proxy_mode {
@@ -633,8 +711,14 @@ pub fn create_api_client(app: &AppHandle, jar: &Arc<Jar>) -> ClientWithMiddlewar
         .build()
 }
 
-pub fn create_img_client(app: &AppHandle) -> ClientWithMiddleware {
-    let builder = reqwest::ClientBuilder::new();
+pub fn create_img_client(app: &AppHandle, jar: &Arc<Jar>) -> ClientWithMiddleware {
+    // 连接挂住时必须能失败：没有超时的话，代理节点不响应会让请求永远悬着，
+// 占满图片并发许可后整条下载队列就停摆了。
+    let builder = reqwest::ClientBuilder::new()
+        .cookie_provider(jar.clone())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30));
+    apply_manual_cookies(app, jar);
 
     let proxy_mode = app.get_config().read().proxy_mode.clone();
     let builder = match proxy_mode {

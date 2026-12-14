@@ -75,6 +75,17 @@ async getUserProfile() : Promise<Result<GetUserProfileRespData, CommandError>> {
     else return { status: "error", error: e  as any };
 }
 },
+/**
+ * 收藏/取消收藏一本漫画，返回服务端告知的实际动作
+ */
+async toggleFavorite(comicId: number) : Promise<Result<ToggleFavoriteRespData, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("toggle_favorite", { comicId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async createDownloadTask(comic: Comic, chapterId: number) : Promise<Result<null, CommandError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("create_download_task", { comic, chapterId }) };
@@ -152,6 +163,26 @@ async syncFavoriteFolder() : Promise<Result<null, CommandError>> {
 },
 async getDownloadedComics() : Promise<Comic[]> {
     return await TAURI_INVOKE("get_downloaded_comics");
+},
+/**
+ * 读取漫画目录下的 `cover.jpg` 并转成 data URL 需要的片段。
+ * 返回 `None` 表示本地没有封面，前端再退回网络地址。
+ */
+async getComicCover(comicDownloadDir: string) : Promise<Result<CoverData | null, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_comic_cover", { comicDownloadDir }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async removeComicsFromIndex(comicIds: number[]) : Promise<Result<null, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("remove_comics_from_index", { comicIds }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
 },
 async exportCbz(comic: Comic) : Promise<Result<null, CommandError>> {
     try {
@@ -274,17 +305,58 @@ isPdfExported: boolean;
 /**
  * 是否曾导出过 CBZ
  */
-isCbzExported: boolean; isDownloaded?: boolean | null; chapterDownloadDir?: string | null }
-export type Comic = { id: number; name: string; addtime: string; description: string; total_views: string; likes: string; chapterInfos: ChapterInfo[]; series_id: string; comment_total: string; author: string[]; tags: string[]; works: string[]; actors: string[]; related_list: RelatedListRespData[]; liked: boolean; is_favorite: boolean; is_aids: boolean; isDownloaded?: boolean | null; comicDownloadDir?: string | null }
+isCbzExported: boolean; 
+/**
+ * 上次下载完成时实际保存的图片数量。
+ * 原站本来就没有图片的章节会记 0，用来和"图片被搬走"区分开
+ */
+imgCount?: number | null; isDownloaded?: boolean | null; chapterDownloadDir?: string | null }
+export type Comic = { id: number; name: string; addtime: string; description: string; total_views: string; likes: string; chapterInfos: ChapterInfo[]; series_id: string; comment_total: string; author: string[]; tags: string[]; works: string[]; actors: string[]; related_list: RelatedListRespData[]; liked: boolean; is_favorite: boolean; is_aids: boolean; isDownloaded?: boolean | null; comicDownloadDir?: string | null; 
+/**
+ * 导出状态，只在从本地库存读取（`from_metadata`）时计算，不写入元数据文件
+ */
+exportStatus?: ExportStatus | null; 
+/**
+ * 漫画种类（按标签推断），只在从本地库存读取时计算，不写入元数据文件
+ */
+region?: ComicRegion | null; 
+/**
+ * 本地文件状态：文件是否真的还在磁盘上
+ */
+localState?: LocalState | null; 
+/**
+ * 元数据还在、但章节目录里已经没有图片的章节数
+ */
+missingChapters?: number | null }
 export type ComicInFavorite = { id: number; author: string; description: string | null; name: string; latestEp: string | null; latestEpAid: string | null; image: string; category: CategoryRespData; categorySub: CategorySubRespData; isDownloaded: boolean; comicDownloadDir: string }
 export type ComicInSearch = { id: number; author: string; name: string; image: string; category: CategoryRespData; categorySub: CategorySubRespData; liked: boolean; isFavorite: boolean; updateAt: number; isDownloaded: boolean; comicDownloadDir: string }
 export type ComicInWeekly = { id: number; author: string; description: string; name: string; image: string; category: Category; category_sub: CategorySub; liked: boolean; is_favorite: boolean; update_at: number; is_downloaded: boolean; comic_download_dir: string }
+/**
+ * 漫画种类分区，按标签推断
+ */
+export type ComicRegion = "japanese" | "korean" | "american" | "other"
 export type CommandError = { err_title: string; message: string }
-export type Config = { username: string; password: string; downloadDir: string; exportDir: string; downloadFormat: DownloadFormat; dirFmt: string; proxyMode: ProxyMode; proxyHost: string; proxyPort: number; enableFileLogger: boolean; chapterConcurrency: number; chapterDownloadIntervalSec: number; imgConcurrency: number; imgDownloadIntervalSec: number; downloadAllFavoritesIntervalSec: number; updateDownloadedComicsIntervalSec: number; apiDomainMode: ApiDomainMode; customApiDomain: string; shouldDownloadCover: boolean; createPdfConcurrency: number; enableMergePdf: boolean; 
+export type Config = { username: string; password: string; downloadDir: string; exportDir: string; downloadFormat: DownloadFormat; dirFmt: string; proxyMode: ProxyMode; proxyHost: string; proxyPort: number; enableFileLogger: boolean; chapterConcurrency: number; chapterDownloadIntervalSec: number; imgConcurrency: number; imgDownloadIntervalSec: number; downloadAllFavoritesIntervalSec: number; updateDownloadedComicsIntervalSec: number; apiDomainMode: ApiDomainMode; customApiDomain: string; 
+/**
+ * 手动粘贴的 cookie（例如 Cloudflare 的 cf_clearance），会应用到 API 与图片客户端
+ */
+manualCookie?: string; 
+/**
+ * 自定义 User-Agent；置空则使用内置默认值。导入 cf_clearance 时需与浏览器一致
+ */
+userAgent?: string; shouldDownloadCover: boolean; createPdfConcurrency: number; enableMergePdf: boolean; 
 /**
  * 导出跳过模式
  */
 exportSkipMode: ExportSkipMode }
+/**
+ * 本地封面数据，直接给前端当 `<img src>` 用，避免走网络请求被 CDN 拒绝
+ */
+export type CoverData = { 
+/**
+ * 真实图片类型，例如 `image/webp`。注意文件后缀统一是 `cover.jpg`，但内容可能是 WebP
+ */
+mime: string; base64: string }
 export type DownloadAllFavoritesEvent = { event: "GetFavoritesStart" } | { event: "GetComicsProgress"; data: { current: number; total: number } } | { event: "StartCreateDownloadTasks"; data: { comicId: number; comicTitle: string; current: number; total: number } } | { event: "CreatingDownloadTask"; data: { comicId: number; current: number } } | { event: "EndCreateDownloadTasks"; data: { comicId: number } } | { event: "GetComicsEnd" }
 export type DownloadEvent = { event: "Speed"; data: { speed: string } } | { event: "Sleeping"; data: { chapterId: number; remainingSec: number } } | { event: "TaskCreate"; data: { state: DownloadTaskState; comic: Comic; chapterInfo: ChapterInfo; downloadedImgCount: number; totalImgCount: number } } | { event: "TaskDelete"; data: { chapterId: number } } | { event: "TaskUpdate"; data: { chapterId: number; state: DownloadTaskState; downloadedImgCount: number; totalImgCount: number } }
 export type DownloadFormat = "Jpeg" | "Png" | "Webp"
@@ -307,13 +379,49 @@ export type ExportSkipMode =
  * 跳过曾导出过的章节（即使本地文件已删除）
  */
 "SkipExported"
+/**
+ * 本地库存里一本漫画的导出情况统计
+ */
+export type ExportStatus = { 
+/**
+ * 统计口径下的章节总数，即已下载的章节数
+ */
+downloadedChapters: number; 
+/**
+ * 其中已导出过 PDF 的章节数
+ */
+pdfExportedChapters: number; 
+/**
+ * 其中已导出过 CBZ 的章节数
+ */
+cbzExportedChapters: number }
 export type FavoriteFolderRespData = { FID: string; UID: string; name: string }
 export type FavoriteSort = "FavoriteTime" | "UpdateTime"
 export type GetFavoriteResult = { list: ComicInFavorite[]; folderList: FavoriteFolderRespData[]; total: number; count: number }
-export type GetUserProfileRespData = { uid: string; username: string; email: string; emailverified: string; photo: string; fname: string; gender: string; message: string | null; coin: number; album_favorites: number; s: string; level_name: string; level: number; nextLevelExp: number; exp: string; expPercent: number; album_favorites_max: number; ad_free: boolean; charge: string; jar: string; invitation_qrcode: string; invitation_url: string; invited_cnt: string }
+export type GetUserProfileRespData = { uid: string; username: string; email: string; emailverified: string; photo: string; 
+/**
+ * 服务端登录响应已不再返回该字段（仅资料接口可能带），缺失时按空串处理
+ */
+fname?: string; gender: string; message: string | null; coin: number; album_favorites: number; s: string; level_name: string; level: number; nextLevelExp: number; exp: string; expPercent: number; album_favorites_max: number; ad_free: boolean; charge: string; jar: string; invitation_qrcode: string; invitation_url: string; invited_cnt: string }
 export type GetWeeklyInfoRespData = { categories: CategoryInWeeklyInfo[]; type: WeeklyType[] }
 export type GetWeeklyResult = { total: number; list: ComicInWeekly[] }
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key in string]: JsonValue }
+/**
+ * 漫画在本地磁盘上的实际状态
+ */
+export type LocalState = 
+/**
+ * 已下载的章节都还有图片
+ */
+"present" | 
+/**
+ * 部分章节的图片已经不在了
+ */
+"partial" | 
+/**
+ * 整本都不在本地了（可能只剩索引）
+ */
+"missing"
 export type LogEvent = { jsonRaw: string }
 export type LogLevel = "TRACE" | "DEBUG" | "INFO" | "WARN" | "ERROR"
 export type LogMetadata = { timestamp: string; level: LogLevel; fields: { [key in string]: JsonValue }; target: string; filename: string; line_number: number; span?: JsonValue; spans?: LogSpan[] }
@@ -323,6 +431,8 @@ export type RelatedListRespData = { id: string; author: string; name: string; im
 export type SearchResult = { searchQuery: string; total: number; content: ComicInSearch[] }
 export type SearchResultVariant = { SearchResult: SearchResult } | { Comic: Comic }
 export type SearchSort = "Latest" | "View" | "Picture" | "Like"
+export type ToggleFavoriteRespData = { status: string; msg: string; type: ToggleType }
+export type ToggleType = "add" | "remove"
 export type UpdateDownloadedComicsEvent = { event: "GetComicStart"; data: { total: number } } | { event: "GetComicProgress"; data: { current: number; total: number } } | { event: "CreateDownloadTasksStart"; data: { comicId: number; comicTitle: string; current: number; total: number } } | { event: "CreateDownloadTaskProgress"; data: { comicId: number; current: number } } | { event: "CreateDownloadTasksEnd"; data: { comicId: number } } | { event: "GetComicEnd" }
 export type WeeklyType = { id: string; title: string }
 

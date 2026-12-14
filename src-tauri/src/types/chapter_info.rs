@@ -21,6 +21,10 @@ pub struct ChapterInfo {
     pub is_pdf_exported: bool,
     /// 是否曾导出过 CBZ
     pub is_cbz_exported: bool,
+    /// 上次下载完成时实际保存的图片数量。
+    /// 原站本来就没有图片的章节会记 0，用来和"图片被搬走"区分开
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub img_count: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_downloaded: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]

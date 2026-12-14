@@ -22,3 +22,10 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# 本地开发产物
+.agents/
+.gemini/
+.ai-memory/
+.unslop-anything/
+Plan/

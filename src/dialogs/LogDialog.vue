@@ -174,10 +174,13 @@ onMounted(() => {
       triggerRef(liveLogRecords)
 
       if (logRecord.level === 'ERROR') {
+        // 系统通知只显示摘要，完整堆栈留在日志面板里，避免一张巨大的错误卡片盖住整个界面
+        const rawMessage = (logRecord.fields['message'] as string) || 'Unknown Error'
+        const summary = rawMessage.length > 160 ? `${rawMessage.slice(0, 160)}…` : rawMessage
         notification.error({
           title: (logRecord.fields['err_title'] as string) || 'Error',
-          description: (logRecord.fields['message'] as string) || 'Unknown Error',
-          duration: 0,
+          description: summary,
+          duration: 6000,
         })
       }
     })
@@ -436,11 +439,11 @@ const LogRecordComponent = defineComponent({
   <n-modal v-model:show="showing" v-if="store.config !== undefined">
     <n-dialog :showIcon="false" @close="showing = false" style="width: 95%">
       <template #header>
-        <div class="text-lg font-bold flex items-center gap-2">
-          <span v-if="viewMode === 'live'">📡 实时日志</span>
-          <span v-else>
-            📂 文件日志
-            <n-tag class="ml-2" type="primary" size="small">
+        <div class="text-[17px] font-semibold flex items-center gap-2">
+          <span v-if="viewMode === 'live'">实时日志</span>
+          <span v-else class="flex items-center">
+            文件日志
+            <n-tag class="ml-2" type="primary" size="small" :bordered="false">
               {{ currentFileName }}
             </n-tag>
           </span>
