@@ -9,7 +9,7 @@ import UncompletedProgresses from './components/UncompletedProgresses.vue'
 import CompletedProgresses from './components/CompletedProgresses.vue'
 import { ProgressData } from '../../types.ts'
 import ExportProgresses from './components/ExportProgresses.vue'
-import { NButton, NIcon, NInput, NInputGroup, NInputGroupLabel, NTabPane, NTabs } from 'naive-ui'
+import { NButton, NIcon, NInput, NInputGroup, NTabPane, NTabs, NTooltip } from 'naive-ui'
 
 const store = useStore()
 
@@ -173,41 +173,51 @@ async function selectDownloadDir() {
 </script>
 
 <template>
-  <div v-if="store.config !== undefined" class="flex flex-col flex-1 overflow-auto">
-    <div class="flex gap-1 box-border px-2 pt-2.5">
-      <n-input-group class="">
-        <n-input-group-label size="small">下载目录</n-input-group-label>
-        <n-input v-model:value="store.config.downloadDir" size="small" readonly @click="selectDownloadDir" />
-        <n-button class="w-10" size="small" @click="showDownloadDirInFileManager">
+  <div v-if="store.config !== undefined" class="h-full min-h-0 flex flex-col overflow-hidden">
+    <div class="shrink-0 flex items-center gap-1.5 px-3 py-2.5">
+      <n-input-group class="min-w-0">
+        <n-input v-model:value="store.config.downloadDir" size="small" readonly placeholder="下载目录" @click="selectDownloadDir" />
+        <n-button class="w-9" size="small" aria-label="在访达中打开下载目录" @click="showDownloadDirInFileManager">
           <template #icon>
-            <n-icon size="20">
+            <n-icon size="17">
               <PhFolderOpen />
             </n-icon>
           </template>
         </n-button>
       </n-input-group>
-      <n-button size="small" @click="settingsDialogShowing = true">
-        <template #icon>
-          <n-icon size="20">
-            <PhGearSix />
-          </n-icon>
+      <n-tooltip placement="bottom-end" :delay="300">
+        <template #trigger>
+          <n-button class="w-9 shrink-0" size="small" aria-label="配置" @click="settingsDialogShowing = true">
+            <template #icon>
+              <n-icon size="17">
+                <PhGearSix />
+              </n-icon>
+            </template>
+          </n-button>
         </template>
         配置
-      </n-button>
+      </n-tooltip>
     </div>
-    <n-tabs class="h-full overflow-auto" v-model:value="store.progressesPaneTabName" type="line" size="small">
-      <n-tab-pane class="h-full p-0! overflow-auto" name="uncompleted" tab="未完成">
+
+    <n-tabs
+      class="flex-1 min-h-0 px-1"
+      v-model:value="store.progressesPaneTabName"
+      type="line"
+      size="small"
+      pane-wrapper-style="min-height: 0;"
+      pane-style="height: 100%; overflow: auto; padding: 0;">
+      <n-tab-pane class="p-0!" name="uncompleted" tab="未完成">
         <UncompletedProgresses />
       </n-tab-pane>
-      <n-tab-pane class="h-full p-0! overflow-auto" name="completed" tab="已完成">
+      <n-tab-pane class="p-0!" name="completed" tab="已完成">
         <CompletedProgresses />
       </n-tab-pane>
-      <n-tab-pane class="h-full p-0! overflow-auto" name="export" tab="导出进度" display-directive="show">
+      <n-tab-pane class="p-0!" name="export" tab="导出进度" display-directive="show">
         <ExportProgresses />
       </n-tab-pane>
 
       <template #suffix>
-        <span class="whitespace-nowrap text-ellipsis overflow-hidden">{{ downloadSpeed }}</span>
+        <span class="whitespace-nowrap text-ellipsis overflow-hidden text-[11px] tabular-nums" style="color: var(--app-label-2)">{{ downloadSpeed }}</span>
       </template>
     </n-tabs>
     <SettingsDialog v-model:showing="settingsDialogShowing" />

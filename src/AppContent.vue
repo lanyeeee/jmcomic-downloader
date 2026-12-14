@@ -1,18 +1,19 @@
 <script setup lang="tsx">
-import { onMounted, ref, watch } from 'vue'
+import { onMounted, onUnmounted, ref, watch } from 'vue'
 import { commands } from './bindings.ts'
-import { NAvatar, NButton, NIcon, NTabPane, NTabs, useMessage } from 'naive-ui'
+import { useMessage } from 'naive-ui'
 import LoginDialog from './dialogs/LoginDialog.vue'
 import SearchPane from './panes/SearchPane.vue'
 import ChapterPane from './panes/ChapterPane/ChapterPane.vue'
-import ProgressesPane from './panes/ProgressesPane/ProgressesPane.vue'
 import FavoritePane from './panes/FavoritePane.vue'
 import AboutDialog from './dialogs/AboutDialog.vue'
-import { PhInfo, PhUser, PhClockCounterClockwise } from '@phosphor-icons/vue'
 import DownloadedPane from './panes/DownloadedPane/DownloadedPane.vue'
 import { useStore } from './store.ts'
 import LogDialog from './dialogs/LogDialog.vue'
 import WeeklyPane from './panes/WeeklyPane.vue'
+import AppRail from './components/AppRail.vue'
+import TaskPanel from './components/TaskPanel.vue'
+import { CurrentTabName } from './types.ts'
 
 const store = useStore()
 
@@ -21,6 +22,8 @@ const message = useMessage()
 const loginDialogShowing = ref<boolean>(false)
 const aboutDialogShowing = ref<boolean>(false)
 const logViewerShowing = ref<boolean>(false)
+
+const TAB_ORDER: CurrentTabName[] = ['search', 'favorite', 'weekly', 'downloaded', 'chapter']
 
 watch(
   () => store.config,
@@ -39,11 +42,53 @@ watch(
   { deep: true },
 )
 
+// 全局快捷键：⌘/Ctrl+1..5 切页，⌘/Ctrl+F 聚焦当前页搜索框，Esc 取消焦点
+function handleKeydown(event: KeyboardEvent) {
+  const withModifier = event.metaKey || event.ctrlKey
+
+  if (!withModifier) {
+    if (event.key === 'Escape') {
+      ;(document.activeElement as HTMLElement | null)?.blur()
+    }
+    return
+  }
+
+  const tabIndex = ['1', '2', '3', '4', '5'].indexOf(event.key)
+  if (tabIndex >= 0) {
+    event.preventDefault()
+    store.currentTabName = TAB_ORDER[tabIndex]
+    return
+  }
+
+  if (event.key.toLowerCase() === 'f') {
+    event.preventDefault()
+    const input = document.querySelector<HTMLInputElement>('.pane-active input')
+    input?.focus()
+    input?.select()
+  }
+}
+
+// 记住上次停留的页面（章节页依赖已选中的漫画，不参与恢复）
+const LAST_TAB_KEY = 'jmcomic-last-tab'
+watch(
+  () => store.currentTabName,
+  (tabName) => {
+    localStorage.setItem(LAST_TAB_KEY, tabName)
+  },
+)
+
 onMounted(async () => {
+  const lastTab = localStorage.getItem(LAST_TAB_KEY) as CurrentTabName | null
+  if (lastTab !== null && lastTab !== 'chapter' && TAB_ORDER.includes(lastTab)) {
+    store.currentTabName = lastTab
+  }
+
   // 屏蔽浏览器右键菜单
   document.oncontextmenu = (event) => {
     event.preventDefault()
   }
+  window.addEventListener('keydown', handleKeydown)
+
   // 获取配置
   store.config = await commands.getConfig()
   // 如果username和password不为空，尝试登录
@@ -57,67 +102,55 @@ onMounted(async () => {
     message.success('自动登录成功')
   }
 })
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', handleKeydown)
+})
 </script>
 
 <template>
   <div v-if="store.config !== undefined" class="h-screen flex overflow-hidden">
-    <n-tabs class="h-full w-1/2" v-model:value="store.currentTabName" type="line" size="small" animated>
-      <n-tab-pane class="h-full overflow-auto p-0!" name="search" tab="搜索" display-directive="show">
+    <AppRail
+      v-model:current="store.currentTabName"
+      @login="loginDialogShowing = true"
+      @logs="logViewerShowing = true"
+      @about="aboutDialogShowing = true" />
+
+    <div class="flex-1 min-w-0 h-full flex flex-col overflow-hidden">
+      <div
+        v-show="store.currentTabName === 'search'"
+        class="pane h-full"
+        :class="{ 'pane-active': store.currentTabName === 'search' }">
         <SearchPane />
-      </n-tab-pane>
-      <n-tab-pane class="h-full overflow-auto p-0!" name="favorite" tab="收藏夹" display-directive="show">
-        <FavoritePane />
-      </n-tab-pane>
-      <n-tab-pane class="h-full overflow-auto p-0!" name="weekly" tab="每周必看" display-directive="show">
-        <WeeklyPane />
-      </n-tab-pane>
-      <n-tab-pane class="h-full overflow-auto p-0!" name="downloaded" tab="本地库存" display-directive="show">
-        <DownloadedPane />
-      </n-tab-pane>
-      <n-tab-pane class="h-full overflow-auto p-0!" name="chapter" tab="章节详情" display-directive="show">
-        <ChapterPane />
-      </n-tab-pane>
-    </n-tabs>
-    <div class="w-1/2 overflow-auto flex flex-col">
-      <div class="flex px-2 gap-1">
-        <n-button type="primary" @click="loginDialogShowing = true">
-          <template #icon>
-            <n-icon>
-              <PhUser />
-            </n-icon>
-          </template>
-          登录
-        </n-button>
-        <n-button @click="logViewerShowing = true">
-          <template #icon>
-            <n-icon size="20">
-              <PhClockCounterClockwise />
-            </n-icon>
-          </template>
-          日志
-        </n-button>
-        <n-button @click="aboutDialogShowing = true">
-          <template #icon>
-            <n-icon size="20">
-              <PhInfo />
-            </n-icon>
-          </template>
-          关于
-        </n-button>
-        <div v-if="store.userProfile !== undefined" class="flex items-center ml-auto overflow-hidden">
-          <n-avatar
-            class="flex-shrink-0"
-            round
-            :size="32"
-            :src="store.userProfile.photo"
-            fallback-src="https://cdn-msp.18comic.vip/templates/frontend/airav/img/title-png/more-ms-jm.webp?v=2" />
-          <span class="whitespace-nowrap text-ellipsis overflow-hidden" :title="store.userProfile.username">
-            {{ store.userProfile.username }}
-          </span>
-        </div>
       </div>
-      <ProgressesPane />
+      <div
+        v-show="store.currentTabName === 'favorite'"
+        class="pane h-full"
+        :class="{ 'pane-active': store.currentTabName === 'favorite' }">
+        <FavoritePane />
+      </div>
+      <div
+        v-show="store.currentTabName === 'weekly'"
+        class="pane h-full"
+        :class="{ 'pane-active': store.currentTabName === 'weekly' }">
+        <WeeklyPane />
+      </div>
+      <div
+        v-show="store.currentTabName === 'downloaded'"
+        class="pane h-full"
+        :class="{ 'pane-active': store.currentTabName === 'downloaded' }">
+        <DownloadedPane />
+      </div>
+      <div
+        v-show="store.currentTabName === 'chapter'"
+        class="pane h-full"
+        :class="{ 'pane-active': store.currentTabName === 'chapter' }">
+        <ChapterPane />
+      </div>
     </div>
+
+    <TaskPanel />
+
     <LoginDialog v-model:showing="loginDialogShowing" />
     <AboutDialog v-model:showing="aboutDialogShowing" />
     <LogDialog v-model:showing="logViewerShowing" />

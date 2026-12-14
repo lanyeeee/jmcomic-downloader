@@ -23,7 +23,7 @@ use crate::{
         download_task_state::DownloadTaskState,
     },
     events::DownloadEvent,
-    extensions::{AppHandleExt, EyreReportToMessage},
+    extensions::{AppHandleExt, EyreReportToMessage, PathIsImg},
     jm_client::IMAGE_DOMAIN,
     types::{ChapterInfo, Comic},
 };
@@ -151,14 +151,8 @@ impl DownloadTask {
         let should_download_cover = self.app.get_config().read().should_download_cover;
         if should_download_cover {
             if let Err(err) = self.download_cover().await {
-                let err_title = "下载封面失败";
-                let message = err.to_message();
-                tracing::error!(err_title, message);
-
-                self.set_state(DownloadTaskState::Failed);
-                self.emit_download_task_update_event();
-
-                return;
+                // 封面只是配图，拿不到不该拖累正文
+                tracing::warn!("下载封面失败，已跳过: {}", err.to_message());
             }
         }
 
@@ -190,10 +184,13 @@ impl DownloadTask {
         let downloaded_img_count = self.downloaded_img_count.load(Ordering::Relaxed);
         let total_img_count = self.total_img_count.load(Ordering::Relaxed);
         if downloaded_img_count != total_img_count {
+            let failed_img_count = total_img_count.saturating_sub(downloaded_img_count);
             let err_title = "下载不完整";
-            let message =
-                eyre!("总共有`{total_img_count}`张图片，但只下载了`{downloaded_img_count}`张")
-                    .to_message();
+            let message = eyre!(
+                "该章节有`{failed_img_count}`张图片下载失败（共`{total_img_count}`张，成功`{downloaded_img_count}`张），临时目录已保留，重新下载时会跳过已完成的图片: `{}`",
+                temp_download_dir.display()
+            )
+            .to_message();
             tracing::error!(err_title, message);
 
             self.set_state(DownloadTaskState::Failed);
@@ -213,7 +210,11 @@ impl DownloadTask {
             return;
         }
 
-        if let Err(err) = self.chapter_info.save_chapter_metadata() {
+        // 记下这一章实际存了多少张图：原站本来就空的话会是 0，
+        // 之后判断"图片是不是被搬走了"时就靠它区分
+        let mut chapter_info = (*self.chapter_info).clone();
+        chapter_info.img_count = Some(i64::from(downloaded_img_count));
+        if let Err(err) = chapter_info.save_chapter_metadata() {
             let err_title = "保存章节元数据失败";
             let message = err.to_message();
             tracing::error!(err_title, message);
@@ -228,20 +229,55 @@ impl DownloadTask {
 
     #[instrument(level = "error", skip_all)]
     async fn download_cover(&self) -> eyre::Result<()> {
+        // 封面在 cdn-msp3 子域名上可能被 Cloudflare 挑战（返回 HTML 而非图片），
+        // 而同一张图在其它 CDN 子域名上通常能正常拿到，所以逐个回退。
+        const COVER_HOSTS: [&str; 3] = [
+            "cdn-msp3.18comic.vip",
+            IMAGE_DOMAIN,
+            "cdn-msp2.18comic.vip",
+        ];
+
         let cover_path = self.comic.get_cover_path().wrap_err("获取封面路径失败")?;
 
+        // 已经存过封面就不再重复请求：每下载一章都会走到这里，重复请求只会白撞 CDN
+        if cover_path.exists() {
+            return Ok(());
+        }
+
+        // 之前所有域名都失败过的话，本本只记一次，不再每章重试；删掉这个标记文件即可重试
+        let failed_marker_path = cover_path.with_file_name("cover.failed");
+        if failed_marker_path.exists() {
+            return Ok(());
+        }
+
         let comic_id = self.comic.id;
-        let url = format!("https://cdn-msp3.18comic.vip/media/albums/{comic_id}.jpg");
+        let mut last_err: Option<eyre::Report> = None;
 
-        let (img_data, _format) = self
-            .app
-            .get_jm_client()
-            .get_img_data_and_format(&url)
-            .await
-            .wrap_err(format!("下载图片`{url}`失败"))?;
+        for host in COVER_HOSTS {
+            let url = format!("https://{host}/media/albums/{comic_id}.jpg");
+            match self.app.get_jm_client().get_img_data_and_format(&url).await {
+                Ok((img_data, _format)) => {
+                    std::fs::write(&cover_path, img_data)
+                        .wrap_err(format!("保存封面到 {} 失败", cover_path.display()))?;
+                    return Ok(());
+                }
+                Err(err) => {
+                    // 单个域名失败用 debug 记录，避免每章刷屏
+                    tracing::debug!("封面 {url} 下载失败: {}", err.to_message());
+                    last_err = Some(err);
+                }
+            }
+        }
 
-        std::fs::write(&cover_path, img_data)
-            .wrap_err(format!("保存图片`{}`失败", cover_path.display()))?;
+        // 全部域名都失败：只汇总警告一条，并留下标记文件，本本不再重试
+        let message = last_err
+            .map(|err| err.to_message())
+            .unwrap_or_else(|| "所有备用 CDN 域名均不可用".to_owned());
+        tracing::warn!("漫画`{}`的封面下载失败，已跳过（不影响正文）: {message}", self.comic.name);
+
+        if let Err(err) = std::fs::write(&failed_marker_path, b"") {
+            tracing::debug!("写入封面失败标记失败: {err:?}");
+        }
 
         Ok(())
     }
@@ -359,14 +395,9 @@ impl DownloadTask {
             }
         };
 
-        let download_format = self.app.get_config().read().download_format;
-        let extension = download_format.extension();
         for path in entries.filter_map(Result::ok).map(|entry| entry.path()) {
-            let should_keep = path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext == "gif" || ext == extension);
-            if should_keep {
+            // 任何图片都保留：超长条图可能被自动存成 jpg，切换下载格式时也不该把已下好的图删掉
+            if path.is_common_img() || path.is_img() {
                 continue;
             }
 

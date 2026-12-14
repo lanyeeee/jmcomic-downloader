@@ -310,7 +310,7 @@ const ExportProgress = defineComponent({
   setup(props) {
     const progressSelectable = computed(() => props.p.state !== 'Processing')
     const selectableClass = computed(() => {
-      return ['selectable', selectedIds.value.has(props.uuid) ? 'selected shadow-md' : 'hover:bg-gray-1']
+      return ['selectable bg-[var(--app-card)]', selectedIds.value.has(props.uuid) ? 'selected' : 'hover:bg-[var(--app-hover)]']
     })
 
     function onContextMenu() {
@@ -336,7 +336,7 @@ const ExportProgress = defineComponent({
       <div
         data-key={props.uuid}
         class={[
-          'flex flex-col border border-solid rounded-md border-gray-2 p-1 mb-2',
+          'flex flex-col rounded-[12px] p-1 mb-2 bg-[var(--app-card)]',
           progressSelectable.value && selectableClass.value,
         ]}
         onContextmenu={progressSelectable.value ? onContextMenu : undefined}>
@@ -349,7 +349,7 @@ const ExportProgress = defineComponent({
             <NIcon class="text-blue-5 mr-2" size={20}>
               <PhCircleNotch class="animate-spin" />
             </NIcon>
-            <NProgress class="text-blue-5" percentage={props.p.percentage} processing>
+            <NProgress class="text-[var(--app-tint)]" percentage={props.p.percentage} processing>
               {props.p.indicator}
             </NProgress>
           </div>
@@ -380,7 +380,7 @@ const ExportProgress = defineComponent({
     <SelectionArea :options="selectionOptions" @move="updateSelectedIds" @start="unselectAll" />
     <div class="flex flex-col">
       <div class="flex">
-        <span class="ml-auto animate-pulse text-red">左键拖动进行框选，右键打开菜单</span>
+        <span class="ml-auto text-[12px]" style="color: var(--app-label-3)">左键拖动进行框选，右键打开菜单</span>
       </div>
 
       <ExportProgress v-for="[uuid, p] in progresses" :key="uuid" :p="p" :uuid="uuid" />

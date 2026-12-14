@@ -102,6 +102,45 @@ impl DownloadImgTask {
         }
     }
 
+    /// 单张图片下载失败会重试 `IMG_RETRY_TIMES` 次，仍失败才放弃。
+    /// 图片下载失败不会拖住整章，但会让章节结束时的校验发现缺图。
+    async fn download_img_with_retry(&self, url: &str) -> Option<(bytes::Bytes, image::ImageFormat)> {
+        const IMG_RETRY_TIMES: u32 = 2;
+
+        let mut last_err: Option<eyre::Report> = None;
+
+        for attempt in 0..=IMG_RETRY_TIMES {
+            match self.app.get_jm_client().get_img_data_and_format(url).await {
+                Ok(data) => {
+                    if attempt > 0 {
+                        tracing::info!("图片第`{attempt}`次重试成功: {url}");
+                    }
+                    return Some(data);
+                }
+                Err(err) => {
+                    last_err = Some(err);
+
+                    if attempt < IMG_RETRY_TIMES {
+                        let wait_secs = f64::from(attempt + 1) * 0.5;
+                        tracing::warn!(
+                            "图片下载失败，{wait_secs}秒后重试（第{}/{IMG_RETRY_TIMES}次）: {url}",
+                            attempt + 1
+                        );
+                        sleep(Duration::from_secs_f64(wait_secs)).await;
+                    }
+                }
+            }
+        }
+
+        let err_title = "下载图片失败";
+        let message = last_err
+            .map(|err| err.to_message())
+            .unwrap_or_else(|| "未知错误".to_owned());
+        tracing::error!(err_title, message);
+
+        None
+    }
+
     #[instrument(level = "error", skip_all)]
     async fn download_img(&self) {
         let url = &self.url;
@@ -128,14 +167,9 @@ impl DownloadImgTask {
 
         tracing::trace!("开始下载图片");
 
-        let (img_data, format) = match self.app.get_jm_client().get_img_data_and_format(url).await {
-            Ok(data) => data,
-            Err(err) => {
-                let err_title = "下载图片失败";
-                let message = err.to_message();
-                tracing::error!(err_title, message);
-                return;
-            }
+        let (img_data, format) = match self.download_img_with_retry(url).await {
+            Some(data) => data,
+            None => return,
         };
         let img_data_len = img_data.len() as u64;
 
@@ -176,7 +210,7 @@ impl DownloadImgTask {
         self.download_task.emit_download_task_update_event();
 
         let img_download_interval_sec = self.app.get_config().read().img_download_interval_sec;
-        sleep(Duration::from_secs(img_download_interval_sec)).await;
+        sleep(Duration::from_secs_f64(img_download_interval_sec)).await;
     }
 
     #[instrument(level = "error", skip_all)]
@@ -276,17 +310,17 @@ async fn save_img(
     block_num: u32,
     src_img_data: Bytes,
     src_format: ImageFormat,
-) -> eyre::Result<()> {
+) -> eyre::Result<PathBuf> {
     if src_format == ImageFormat::Gif {
         std::fs::write(save_path, src_img_data)
             .wrap_err(format!("保存图片`{}`失败", save_path.display()))?;
         tracing::trace!("图片成功保存到磁盘");
-        return Ok(());
+        return Ok(save_path.to_path_buf());
     }
 
     let save_path = save_path.to_path_buf();
     let current_span = tracing::Span::current();
-    let process_img = move || -> eyre::Result<()> {
+    let process_img = move || -> eyre::Result<PathBuf> {
         let _enter = current_span.enter();
         let mut src_img = image::load_from_memory(&src_img_data)
             .wrap_err("解码图片失败")?
@@ -298,6 +332,7 @@ async fn save_img(
             stitch_img(&mut src_img, block_num)
         };
 
+        let mut final_path = save_path.clone();
         let mut dst_img_data = Vec::new();
         match download_format {
             DownloadFormat::Jpeg => {
@@ -312,16 +347,29 @@ async fn save_img(
                 dst_img.write_with_encoder(encoder)?;
             }
             DownloadFormat::Webp => {
-                dst_img.write_to(&mut Cursor::new(&mut dst_img_data), ImageFormat::WebP)?;
+                // WebP 单边最大 16383px，超长条图（例如 740x19000）会直接报 Invalid dimensions。
+                // 这种图改用 JPEG 保存，保证能落地；扩展名一起改掉，避免内容和后缀不一致。
+                const WEBP_MAX_DIMENSION: u32 = 16_383;
+                if dst_img.width() > WEBP_MAX_DIMENSION || dst_img.height() > WEBP_MAX_DIMENSION {
+                    tracing::info!(
+                        "图片尺寸 {}x{} 超出 WebP 上限 {WEBP_MAX_DIMENSION}，改存为 JPEG",
+                        dst_img.width(),
+                        dst_img.height()
+                    );
+                    final_path = save_path.with_extension("jpg");
+                    dst_img.write_to(&mut Cursor::new(&mut dst_img_data), ImageFormat::Jpeg)?;
+                } else {
+                    dst_img.write_to(&mut Cursor::new(&mut dst_img_data), ImageFormat::WebP)?;
+                }
             }
         }
 
-        std::fs::write(&save_path, dst_img_data)
-            .wrap_err(format!("保存图片`{}`失败", save_path.display()))?;
-        Ok(())
+        std::fs::write(&final_path, dst_img_data)
+            .wrap_err(format!("保存图片`{}`失败", final_path.display()))?;
+        Ok(final_path)
     };
 
-    let (sender, receiver) = tokio::sync::oneshot::channel::<eyre::Result<()>>();
+    let (sender, receiver) = tokio::sync::oneshot::channel::<eyre::Result<PathBuf>>();
     rayon::spawn(move || {
         let _ = sender.send(process_img());
     });
@@ -355,4 +403,61 @@ fn stitch_img(src_img: &mut RgbImage, block_num: u32) -> RgbImage {
     }
 
     stitched_img
+}
+
+#[cfg(test)]
+mod save_img_tests {
+    use super::save_img;
+    use crate::types::DownloadFormat;
+    use bytes::Bytes;
+    use image::{ImageFormat, RgbImage};
+    use std::io::Cursor;
+
+    fn build_jpeg(width: u32, height: u32) -> Bytes {
+        let img = RgbImage::from_pixel(width, height, image::Rgb([120, 130, 140]));
+        let mut buf = Vec::new();
+        img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Jpeg)
+            .expect("生成测试图片失败");
+        Bytes::from(buf)
+    }
+
+    fn temp_png_path(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        std::env::temp_dir().join(format!("jmcomic-saveimg-{tag}-{nanos}.webp"))
+    }
+
+    #[tokio::test]
+    async fn oversized_image_falls_back_to_jpeg() {
+        // 高度接近真实场景里的超长条图，超过 WebP 的 16383 上限
+        let data = build_jpeg(8, 20_000);
+        let path = temp_png_path("tall");
+
+        let saved = save_img(&path, DownloadFormat::Webp, 0, data, ImageFormat::Jpeg)
+            .await
+            .expect("超长图应该能保存成功");
+
+        assert_eq!(saved.extension().and_then(|e| e.to_str()), Some("jpg"));
+        let bytes = std::fs::read(&saved).expect("读取保存的图片失败");
+        let format = image::guess_format(&bytes).expect("识别格式失败");
+        assert_eq!(format, ImageFormat::Jpeg);
+        std::fs::remove_file(&saved).ok();
+    }
+
+    #[tokio::test]
+    async fn normal_image_stays_webp() {
+        let data = build_jpeg(100, 150);
+        let path = temp_png_path("normal");
+
+        let saved = save_img(&path, DownloadFormat::Webp, 0, data, ImageFormat::Jpeg)
+            .await
+            .expect("普通图应该能保存成功");
+
+        assert_eq!(saved.extension().and_then(|e| e.to_str()), Some("webp"));
+        let bytes = std::fs::read(&saved).expect("读取保存的图片失败");
+        assert_eq!(image::guess_format(&bytes).expect("识别格式失败"), ImageFormat::WebP);
+        std::fs::remove_file(&saved).ok();
+    }
 }

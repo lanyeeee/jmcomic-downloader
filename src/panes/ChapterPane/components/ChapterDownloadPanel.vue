@@ -3,7 +3,7 @@ import { PartialSelectionOptions, SelectionArea, SelectionEvent } from '@viselec
 import { computed, defineComponent, nextTick, PropType, ref, watch, watchEffect, useTemplateRef } from 'vue'
 import { ChapterInfo, commands, DownloadTaskState } from '../../../bindings.ts'
 import { useStore } from '../../../store.ts'
-import { DropdownOption, NButton, NCheckbox, NDropdown, NRadioButton, NRadioGroup } from 'naive-ui'
+import { DropdownOption, NButton, NCheckbox, NDropdown, NRadioButton, NRadioGroup, useMessage } from 'naive-ui'
 import { ChapterPaneMode } from '../ChapterPane.vue'
 
 type State = DownloadTaskState | 'Idle'
@@ -86,6 +86,16 @@ function updateSelectedIds({
   extractIds(removed).forEach((id) => selectedIds.value.delete(id))
 }
 
+function checkAllChapters() {
+  chapterInfos.value
+    .filter((chapter) => isChapterSelectable(chapter))
+    .forEach((chapter) => checkedIds.value.add(chapter.chapterId))
+}
+
+function uncheckAllChapters() {
+  checkedIds.value.clear()
+}
+
 const dropdownX = ref<number>(0)
 const dropdownY = ref<number>(0)
 const dropdownShowing = ref<boolean>(false)
@@ -115,9 +125,7 @@ const dropdownOptions: DropdownOption[] = [
     key: 'check-all',
     props: {
       onClick: () => {
-        chapterInfos.value
-          .filter((chapter) => isChapterSelectable(chapter))
-          .forEach((chapter) => checkedIds.value.add(chapter.chapterId))
+        checkAllChapters()
         dropdownShowing.value = false
       },
     },
@@ -127,7 +135,7 @@ const dropdownOptions: DropdownOption[] = [
     key: 'uncheck-all',
     props: {
       onClick: () => {
-        checkedIds.value.clear()
+        uncheckAllChapters()
         dropdownShowing.value = false
       },
     },
@@ -142,19 +150,28 @@ async function showDropdown(e: MouseEvent) {
   dropdownY.value = e.clientY
 }
 
-async function downloadCheckedChapters() {
-  if (store.pickedComic === undefined) {
+const message = useMessage()
+const favoriteSubmitting = ref(false)
+const isFavorite = computed(() => store.pickedComic?.is_favorite === true)
+
+async function toggleFavorite() {
+  if (store.pickedComic === undefined || favoriteSubmitting.value) {
     return
   }
 
-  const chapterIdsToDownload = chapterInfos.value
-    .filter((chapter) => isChapterSelectable(chapter) && checkedIds.value.has(chapter.chapterId))
-    .map((chapter) => chapter.chapterId)
-  if (chapterIdsToDownload.length === 0) {
-    return
+  favoriteSubmitting.value = true
+  try {
+    const result = await commands.toggleFavorite(store.pickedComic.id)
+    if (result.status === 'error') {
+      message.error(result.error.message)
+      return
+    }
+    const added = result.data.type === 'add'
+    store.pickedComic.is_favorite = added
+    message.success(added ? '已收藏' : '已取消收藏')
+  } finally {
+    favoriteSubmitting.value = false
   }
-
-  await commands.createDownloadTasks(store.pickedComic, chapterIdsToDownload)
 }
 
 function getChapterState(chapter: ChapterInfo): State {
@@ -187,7 +204,7 @@ const ChapterCheckbox = defineComponent({
       <NCheckbox
         data-key={props.chapter.chapterId}
         class={[
-          'hover:bg-gray-200!',
+          'hover:bg-[var(--app-fill)]!',
           {
             selectable: isChapterSelectable(props.chapter),
             selected: selectedIds.value.has(props.chapter.chapterId),
@@ -218,8 +235,12 @@ const ChapterCheckbox = defineComponent({
         <n-radio-button value="download">下载</n-radio-button>
         <n-radio-button value="export">导出</n-radio-button>
       </n-radio-group>
+      <n-button size="small" @click="checkAllChapters">全选</n-button>
+      <n-button size="small" @click="uncheckAllChapters">取消全选</n-button>
       <n-button class="ml-auto" size="small" @click="props.reload">刷新</n-button>
-      <n-button size="small" type="primary" @click="downloadCheckedChapters">下载勾选章节</n-button>
+      <n-button size="small" type="primary" :loading="favoriteSubmitting" @click="toggleFavorite">
+        {{ isFavorite ? '已收藏' : '收藏' }}
+      </n-button>
     </div>
 
     <SelectionArea ref="selectionAreaRef" :options="selectionOptions" @move="updateSelectedIds" @start="unselectAll" />

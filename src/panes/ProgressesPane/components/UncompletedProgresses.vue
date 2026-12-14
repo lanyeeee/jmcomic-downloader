@@ -3,7 +3,7 @@ import { ProgressData } from '../../../types.ts'
 import { ref, watchEffect, computed, nextTick, useTemplateRef, defineComponent, PropType } from 'vue'
 import { PartialSelectionOptions, SelectionArea, SelectionEvent } from '@viselect/vue'
 import { commands } from '../../../bindings.ts'
-import { DropdownOption, NDropdown, NIcon, NProgress, ProgressProps } from 'naive-ui'
+import { DropdownOption, NButton, NDropdown, NIcon, NProgress, ProgressProps } from 'naive-ui'
 import { useStore } from '../../../store.ts'
 import {
   PhPause,
@@ -31,6 +31,32 @@ const uncompletedProgresses = computed<[number, ProgressData][]>(() =>
     .filter(([, { state }]) => state !== 'Completed')
     .sort((a, b) => b[1].totalImgCount - a[1].totalImgCount),
 )
+
+type GroupKey = 'failed' | 'downloading' | 'pending' | 'paused'
+
+const groupDefs: { key: GroupKey; label: string; state: string }[] = [
+  { key: 'failed', label: '失败', state: 'Failed' },
+  { key: 'downloading', label: '下载中', state: 'Downloading' },
+  { key: 'pending', label: '排队中', state: 'Pending' },
+  { key: 'paused', label: '已暂停', state: 'Paused' },
+]
+
+// 按状态分组，失败的一组排在最前面，方便直接重试
+const groupedProgresses = computed(() =>
+  groupDefs.map((def) => ({
+    ...def,
+    items: uncompletedProgresses.value.filter(([, progress]) => progress.state === def.state),
+  })),
+)
+
+async function retryGroup(items: [number, ProgressData][]) {
+  for (const [chapterId, progress] of items) {
+    const result = await commands.createDownloadTask(progress.comic, chapterId)
+    if (result.status === 'error') {
+      console.error(result.error)
+    }
+  }
+}
 
 watchEffect(() => {
   // 只保留未完成的章节id
@@ -262,8 +288,8 @@ const UncompletedProgress = defineComponent({
     return () => (
       <div
         class={[
-          'selectable p-3 mb-2 rounded-lg',
-          selectedIds.value.has(props.p.chapterInfo.chapterId) ? 'selected shadow-md' : 'hover:bg-gray-1',
+          'selectable p-3 mb-2 rounded-[12px] bg-[var(--app-card)]',
+          selectedIds.value.has(props.p.chapterInfo.chapterId) ? 'selected' : 'hover:bg-[var(--app-hover)]',
         ]}
         onDblclick={onDoubleClick}
         onContextmenu={onContextMenu}>
@@ -294,13 +320,33 @@ const UncompletedProgress = defineComponent({
   <div class="uncompleted-progresses-selection-container h-full flex flex-col px-2" @contextmenu="showDropdown">
     <SelectionArea ref="selectionAreaRef" :options="selectionOptions" @move="updateSelectedIds" @start="unselectAll" />
     <span class="ml-auto select-none">左键拖动进行框选，右键打开菜单，双击暂停/继续</span>
+    <div v-if="uncompletedProgresses.length === 0" class="flex-1 flex items-center justify-center text-[15px]" style="color: var(--app-label-2)">
+      暂无进行中的任务
+    </div>
     <div class="h-full select-none">
-      <UncompletedProgress
-        ref="selectableRefs"
-        v-for="[chapterId, p] in uncompletedProgresses"
-        :key="chapterId"
-        :data-key="chapterId"
-        :p="p" />
+      <template v-for="group in groupedProgresses" :key="group.key">
+        <div
+          v-if="group.items.length > 0"
+          class="flex items-center gap-2 px-1 pt-2 pb-1 sticky top-0 z-1" style="background: var(--app-bg)">
+          <span class="text-sm font-medium">{{ group.label }}</span>
+          <span class="text-xs tabular-nums" style="color: var(--app-label-3)">{{ group.items.length }}</span>
+          <n-button
+            v-if="group.key === 'failed'"
+            class="ml-auto"
+            size="tiny"
+            type="primary"
+            tertiary
+            @click="retryGroup(group.items)">
+            全部重试
+          </n-button>
+        </div>
+        <UncompletedProgress
+          v-for="[chapterId, p] in group.items"
+          :key="chapterId"
+          ref="selectableRefs"
+          :data-key="chapterId"
+          :p="p" />
+      </template>
     </div>
     <n-dropdown
       placement="bottom-start"

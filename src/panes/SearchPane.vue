@@ -70,51 +70,61 @@ async function search(keyword: string, page: number, sort: SearchSort) {
 </script>
 
 <template>
-  <div class="h-full flex flex-col gap-2">
-    <n-input-group class="box-border px-2 pt-2">
-      <FloatLabelInput
-        label="关键词(jm号也可以)"
-        size="small"
-        v-model:value="searchInput"
-        clearable
-        @keydown.enter="search(searchInput.trim(), 1, sortSelected)" />
-      <n-select
-        class="w-45%"
-        v-model:value="sortSelected"
-        :options="sortOptions"
-        :show-checkmark="false"
-        size="small"
-        @update-value="search(searchInput.trim(), 1, $event)" />
-      <n-button
-        :loading="searching"
-        type="primary"
-        size="small"
-        class="w-15%"
-        @click="search(searchInput.trim(), 1, sortSelected)">
-        <template #icon>
-          <n-icon size="22">
-            <PhMagnifyingGlass />
-          </n-icon>
-        </template>
-      </n-button>
-    </n-input-group>
+  <div class="h-full flex flex-col">
+    <h1 class="ios-large-title">搜索</h1>
 
-    <div v-if="store.searchResult !== undefined" class="flex flex-col gap-row-2 overflow-auto box-border px-2">
-      <ComicCard
-        v-for="comicInSearch in store.searchResult.content"
-        :key="comicInSearch.id"
-        :comic-id="comicInSearch.id"
-        :comic-title="comicInSearch.name"
-        :comic-author="comicInSearch.author"
-        :comic-category="comicInSearch.category"
-        :comic-category-sub="comicInSearch.categorySub"
-        :comic-downloaded="comicInSearch.isDownloaded"
-        :comic-download-dir="comicInSearch.comicDownloadDir" />
+    <div class="px-4 pb-3">
+      <n-input-group class="box-border">
+        <FloatLabelInput
+          label="关键词（JM 号也可以）"
+          size="small"
+          v-model:value="searchInput"
+          clearable
+          @keydown.enter="search(searchInput.trim(), 1, sortSelected)" />
+        <n-select
+          class="w-45%"
+          v-model:value="sortSelected"
+          :options="sortOptions"
+          :show-checkmark="false"
+          size="small"
+          @update-value="search(searchInput.trim(), 1, $event)" />
+        <n-button
+          :loading="searching"
+          type="primary"
+          size="small"
+          class="w-15%"
+          aria-label="搜索"
+          @click="search(searchInput.trim(), 1, sortSelected)">
+          <template #icon>
+            <n-icon size="20">
+              <PhMagnifyingGlass />
+            </n-icon>
+          </template>
+        </n-button>
+      </n-input-group>
+    </div>
+
+    <div v-if="store.searchResult !== undefined" class="flex-1 min-h-0 overflow-auto box-border px-4 pb-3">
+      <div class="ios-group">
+        <ComicCard
+          v-for="comicInSearch in store.searchResult.content"
+          :key="comicInSearch.id"
+          :comic-id="comicInSearch.id"
+          :comic-title="comicInSearch.name"
+          :comic-author="comicInSearch.author"
+          :comic-category="comicInSearch.category"
+          :comic-category-sub="comicInSearch.categorySub"
+          :comic-downloaded="comicInSearch.isDownloaded"
+          :comic-download-dir="comicInSearch.comicDownloadDir" />
+      </div>
+    </div>
+    <div v-else class="flex-1 flex items-center justify-center text-[15px] select-none" style="color: var(--app-label-2)">
+      输入关键词或 JM 号，开始找本子
     </div>
 
     <n-pagination
       v-if="searchPageCount > 0"
-      class="box-border p-2 pt-0 mt-auto"
+      class="box-border px-4 py-2.5 mt-auto"
       :page-count="searchPageCount"
       :page="searchPage"
       @update:page="search(searchInput.trim(), $event, sortSelected)" />
